@@ -81,6 +81,7 @@ on:
       - 'ansible/**'
       - 'tests/ansible/**'
       - 'tests/integration/nonroot_upgrade/**'
+      - 'tests/integration/auth_startup/**'
       - 'techsupport/**'
       - '.github/workflows/playbook-ci.yml'
       - '.github/scripts/upgrade_convergence.py'
@@ -89,6 +90,7 @@ on:
       - 'ansible/**'
       - 'tests/ansible/**'
       - 'tests/integration/nonroot_upgrade/**'
+      - 'tests/integration/auth_startup/**'
       - 'techsupport/**'
       - '.github/workflows/playbook-ci.yml'
       - '.github/scripts/upgrade_convergence.py'
@@ -3509,6 +3511,61 @@ jobs:
         run: |
           for n in $NODES gpu-2; do docker rm -f "$n" || true; done
           docker network rm spur-ci-auth || true
+
+  # Native-auth startup barrier for both spur_auth_enabled values; preflight refusals change nothing.
+  integration-auth-startup:
+    runs-on: ubuntu-latest
+    needs: lint
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Check out ROCm/spur (for a spurauthd-capable build)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          repository: ROCm/spur
+          path: spur-src
+          fetch-depth: 1
+
+      - name: Install build deps
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler build-essential
+
+      - name: Cache cargo + build output
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            spur-src/target
+          key: spur-auth-cargo-${{ runner.os }}-${{ hashFiles('spur-src/Cargo.lock') }}
+          restore-keys: |
+            spur-auth-cargo-${{ runner.os }}-
+
+      - name: Build spur (incl. spurauthd) and stage binaries
+        working-directory: spur-src
+        run: |
+          set -euo pipefail
+          source "$HOME/.cargo/env" 2>/dev/null || true
+          cargo build --release -p spur-cli -p spurctld -p spurd -p spur-stepd -p spurauthd
+          mkdir -p "$GITHUB_WORKSPACE/spur-bin"
+          for b in spur spurctld spurd spurstepd spurauthd; do
+            cp "target/release/$b" "$GITHUB_WORKSPACE/spur-bin/$b"
+          done
+
+      - name: Install ansible + docker connection plugin
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install ansible-core
+          ansible-galaxy collection install community.docker
+
+      - name: Auth startup barrier scenarios
+        run: tests/integration/auth_startup/run.sh "$GITHUB_WORKSPACE/spur-bin"
 
   # ---------------------------------------------------------------------------
   # SPUR-managed k0s over spur_transport=direct + calico (VXLAN fallback)

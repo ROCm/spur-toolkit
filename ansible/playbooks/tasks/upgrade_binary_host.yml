@@ -32,8 +32,8 @@
     port: "{{ spur_controller_port if ru_upgrade_role == 'controller' else spur_agent_port }}"
     timeout: "{{ spur_controller_start_timeout_secs if ru_upgrade_role == 'controller' else 200 }}"
     plugin_dir: "{{ spur_mpi_plugin_dir }}"
-    auth: "{{ spur_auth_enabled }}"
-    cluster: "{{ spur_cluster_name }}"
+    auth: "{{ (spur_auth_mint | default(spur_auth_enabled | default(false)) | bool) and not (spur_auth_mint_deferred | default(false)) }}"
+    cluster: "{{ spur_auth_mint_cluster | default(spur_cluster_name) }}"
     verify_only: true
   register: ru_activated
   when:

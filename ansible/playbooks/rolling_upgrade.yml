@@ -173,51 +173,6 @@
       changed_when: false
       failed_when: spur_pre_upgrade_health.rc != 0
 
-    # Auth carry-forward guard. rolling_upgrade only *upgrades* a cluster already
-    # on plugin="spur". First-time enablement (jwt->spur) on HA needs every
-    # controller restarted together — a switched leader rejects a request
-    # forwarded by an unswitched peer, so a serial rolling switch would break the
-    # cluster. Read the live plugin from the first controller's daemon spur.conf.
-    - name: Read the live [auth] plugin from spur.conf (auth-switch guard)
-      ansible.builtin.shell: |
-        awk '/^[ \t]*\[/{a=($0 ~ /^[ \t]*\[auth\][ \t]*$/)} a && /^[ \t]*plugin[ \t]*=/{gsub(/[" \t]/,"");sub(/plugin=/,"");print;exit}' {{ spur_home }}/etc/spur.conf 2>/dev/null || true
-      args:
-        executable: /bin/bash
-      register: ru_live_auth_plugin
-      changed_when: false
-      failed_when: false
-
-    - name: Refuse a first-time jwt->spur switch through rolling_upgrade on an HA cluster
-      ansible.builtin.fail:
-        msg: >-
-          spur_auth_enabled=true but this cluster is not yet on plugin="spur"
-          (live plugin: '{{ (ru_live_auth_plugin.stdout | trim) or "jwt" }}') and has
-          {{ groups['spur_controllers'] | length }} controllers. Switching the native
-          auth plugin on an HA cluster requires restarting all controllers together,
-          which rolling_upgrade.yml cannot do one-at-a-time (serial: 1). Enable auth
-          with deploy.yml (-e spur_auth_enabled=true -e spur_overwrite_conf=true)
-          during a maintenance window; rolling_upgrade.yml then carries it forward on
-          later binary bumps.
-      when:
-        - spur_auth_enabled | default(false) | bool
-        - (ru_live_auth_plugin.stdout | trim) != 'spur'
-        - (groups['spur_controllers'] | length) > 1
-
-    - name: Refuse single-controller first-time auth enablement without spur_overwrite_conf
-      ansible.builtin.fail:
-        msg: >-
-          spur_auth_enabled=true on a first-time enable but spur_overwrite_conf is
-          not set: the daemon spur.conf [auth] block only renders when you ALSO pass
-          -e spur_overwrite_conf=true, otherwise spurctld/spurd stay on the old
-          plugin while the CLI switches to native creds (which the old plugin then
-          rejects — including root's own CLI calls later in this run). Re-run with
-          -e spur_overwrite_conf=true, or use deploy.yml for first-time enablement.
-      when:
-        - spur_auth_enabled | default(false) | bool
-        - (ru_live_auth_plugin.stdout | trim) != 'spur'
-        - (groups['spur_controllers'] | length) == 1
-        - not (spur_overwrite_conf | default(false) | bool)
-
     # cgroup enforcement change on upgrade. If the live spur.conf has no [cgroup]
     # section and we're not re-rendering it, the upgraded spurd starts enforcing
     # cgroup-v2 DEFAULTS — memory caps on --mem-per-cpu jobs, and a default-deny
@@ -259,6 +214,46 @@
          spur_force_upgrade_busy_agents | default(false) | bool,
          spur_in_place_upgrade | default(false) | bool] | select | list | length > 1
 
+# Judged fleet-wide before staging, so a later host's defect cannot surface mid-rollout.
+- name: Native auth startup preflight (read-only)
+  hosts: spur_controllers:spur_agents
+  become: true
+  gather_facts: false
+  strategy: linear
+  tasks:
+    - name: Check next-start auth readiness across the fleet
+      ansible.builtin.include_tasks: tasks/auth_startup_check.yml
+      vars:
+        asc_operation: rolling
+        asc_phase: preflight
+
+- name: Distribute native auth keys before the restart window
+  hosts: "spur_controllers:spur_agents{{ '' if (spur_auth_enabled | default(false) | bool) else ':!all' }}"
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  ignore_unreachable: "{{ spur_ignore_unreachable_agents | default(false) | bool }}"
+  tasks:
+    - name: Distribute this host's key files (no service restart)
+      ansible.builtin.include_role:
+        name: spur_auth
+        tasks_from: keys
+      vars:
+        # The target spurauthd may only arrive with this upgrade; service.yml checks it.
+        spur_auth_defer_binary_check: true
+
+- name: Verify the distributed keys across the fleet before any restart
+  hosts: "spur_controllers:spur_agents{{ '' if (spur_auth_enabled | default(false) | bool) else ':!all' }}"
+  become: true
+  gather_facts: false
+  strategy: linear
+  tasks:
+    - name: Check the final next-start auth state
+      ansible.builtin.include_tasks: tasks/auth_startup_check.yml
+      vars:
+        asc_operation: rolling
+        asc_phase: verify
+
 # Preparation runs outside serial plays so artifacts and target metadata are shared.
 - name: Prepare and stage local in-place upgrades
   hosts: spur_controllers:spur_agents
@@ -277,7 +272,7 @@
           {%- set roles = (['controller'] if name in groups['spur_controllers'] else [])
                          + (['agent'] if name in groups['spur_agents'] else []) -%}
           {%- set _ = targets.update({name: {'source': h.spur_binary_src | default(''),
-              'roles': roles, 'auth': h.spur_auth_enabled | bool,
+              'roles': roles, 'auth': h.spur_auth_mint | default(h.spur_auth_enabled) | bool,
               'mpi': h.spur_mpi_plugin_enabled | bool,
               'in_place': h.spur_in_place_upgrade | default(false) | bool,
               'overwrite_conf': h.spur_overwrite_conf | bool}}) -%}

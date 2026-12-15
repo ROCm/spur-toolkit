@@ -16,7 +16,6 @@
 
 - name: Clean native authentication on the removed agent
   ansible.builtin.include_tasks: remove_agent_auth.yml
-  when: spur_auth_enabled | default(false) | bool
 
 # Supervisors outlive spurd; decommissioned nodes must also remove their sessions.
 - name: Reap job supervisors and session state on nodes being removed

@@ -20,6 +20,7 @@ def main():
             "accounting": {"type": "bool", "default": True},
             "cgroup": {"type": "bool", "default": True},
             "require_stepd": {"type": "bool", "default": False},
+            "auth_detect": {"type": "bool", "default": False},
         },
         supports_check_mode=True,
     )

@@ -50,7 +50,7 @@ class LocalAuthKeysTests(unittest.TestCase):
                 )
                 guard.chmod(0o755)
                 role_tasks = yaml.safe_load(
-                    (ANSIBLE / "roles/spur_auth/tasks/main.yml").read_text()
+                    (ANSIBLE / "roles/spur_auth/tasks/keys.yml").read_text()
                 )
                 start = next(
                     i
@@ -85,6 +85,8 @@ class LocalAuthKeysTests(unittest.TestCase):
                     "spur_auth_key_dir": str(remote),
                     "spur_auth_key_files": files,
                     "spur_install_dir": str(remote),
+                    # Verdict of the fleet preflight, which this fixture does not run.
+                    "spur_auth_generate_ok": True,
                 }
                 inventory = {
                     "all": {

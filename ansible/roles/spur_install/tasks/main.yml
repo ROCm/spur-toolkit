@@ -21,10 +21,10 @@
          + (['spurctld'] if inventory_hostname in groups['spur_controllers'] else [])
          + (['spurd'] if inventory_hostname in groups['spur_agents'] else [])
          + (['spurstepd'] if (inventory_hostname in groups['spur_agents'] and (spur_require_stepd | default(false) | bool)) else [])
-         + (['spurauthd'] if ((spur_auth_enabled | default(false) | bool) and (spur_require_authd | default(false) | bool)) else []) }}
+         + (['spurauthd'] if ((spur_auth_mint | default(spur_auth_enabled | default(false)) | bool) and (spur_require_authd | default(false) | bool)) else []) }}
     spur_optional_bins: >-
       {{ (['spurstepd'] if (inventory_hostname in groups['spur_agents'] and not (spur_require_stepd | default(false) | bool)) else [])
-         + (['spurauthd'] if ((spur_auth_enabled | default(false) | bool) and not (spur_require_authd | default(false) | bool)) else []) }}
+         + (['spurauthd'] if ((spur_auth_mint | default(spur_auth_enabled | default(false)) | bool) and not (spur_require_authd | default(false) | bool)) else []) }}
 
 # Check prerequisites and prepare the daemon directories before binaries land.
 - name: Preflight — commands, daemons, ports, existing install, directory layout
@@ -80,7 +80,7 @@
           'source': h.spur_binary_src | default(spur_binary_src | default('')),
           'roles': (['controller'] if name in groups['spur_controllers'] else [])
                    + (['agent'] if name in groups['spur_agents'] else []),
-          'auth': h.spur_auth_enabled | default(spur_auth_enabled | default(false)) | bool,
+          'auth': h.spur_auth_mint | default(h.spur_auth_enabled | default(spur_auth_enabled | default(false))) | bool,
           'mpi': h.spur_mpi_plugin_enabled | default(spur_mpi_plugin_enabled | default(true)) | bool}}) -%}
       {%- endif -%}
       {%- endfor -%}
@@ -201,7 +201,7 @@
     # Reported (not enforced) so the warning below can name the exact problem.
     [ -f "{{ spur_install_dir }}/spurstepd" ] && echo STEPD_PRESENT || echo STEPD_MISSING
     {% endif %}
-    {% if spur_auth_enabled | default(false) | bool %}
+    {% if (spur_auth_mint | default(spur_auth_enabled | default(false)) | bool) %}
     # Reported (not enforced) too — the native-auth mint, needed on every host.
     [ -f "{{ spur_install_dir }}/spurauthd" ] && echo AUTHD_PRESENT || echo AUTHD_MISSING
     {% endif %}
@@ -243,12 +243,12 @@
   ansible.builtin.debug:
     msg: >-
       WARNING: {{ inventory_hostname }} has no spurauthd in {{ spur_install_dir }}.
-      spur_auth_enabled=true needs the credential mint on every host. Build it
+      Native auth needs the credential mint on every host. Build it
       with `cargo build --release -p spurauthd` into spur_binary_src, or use a
       release/nightly that includes ROCm/spur#919. Set -e spur_require_authd=true
       to make this a hard failure instead of a warning.
   when:
-    - spur_auth_enabled | default(false) | bool
+    - spur_auth_mint | default(spur_auth_enabled | default(false)) | bool
     - not (pf_preflight.unreachable | default(false))
     - "'AUTHD_MISSING' in (spur_ver.stdout | default(''))"
 

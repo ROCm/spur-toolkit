@@ -1,11 +1,31 @@
 ---
+- name: Detect native auth on this host (flag or this cluster's spurauthd unit)
+  ansible.builtin.stat:
+    path: /etc/systemd/system/spurauthd.service
+    get_checksum: false
+  register: spur_auth_unit
+
+- name: Read the installed spurauthd unit
+  ansible.builtin.slurp:
+    src: /etc/systemd/system/spurauthd.service
+  register: spur_auth_unit_body
+  when: spur_auth_unit.stat.exists | default(false)
+
+# The unit path is global; only claim it when it mints for this cluster.
+- name: Record whether native auth was in use here
+  ansible.builtin.set_fact:
+    spur_auth_present: >-
+      {{ (spur_auth_enabled | default(false) | bool)
+         or ((spur_auth_unit_body.content | default('') | b64decode)
+             is search('--cluster\s+' ~ (spur_cluster_name | regex_escape) ~ '(\s|$)', multiline=True)) }}
+
 # CLI configuration is host-local and outside spur_home, so wipe it separately.
 - name: Remove native-auth CLI config (only when -e wipe=true)
   ansible.builtin.file:
     path: "{{ spur_auth_conf_dir }}/spur.conf"
     state: absent
   when:
-    - spur_auth_enabled | default(false) | bool
+    - spur_auth_present
     - (wipe | default(false) | bool)
     - spur_ok_to_disrupt
 
@@ -18,7 +38,7 @@
   changed_when: true
   failed_when: false
   when:
-    - spur_auth_enabled | default(false) | bool
+    - spur_auth_present
     - (wipe | default(false) | bool)
     - spur_ok_to_disrupt
     - spur_auth_key_dir == spur_auth_conf_dir
@@ -30,7 +50,7 @@
       shared/relocated key location and leaving its *.jwks files in place. Wipe it
       manually only once you're sure no surviving host still needs those keys.
   when:
-    - spur_auth_enabled | default(false) | bool
+    - spur_auth_present
     - (wipe | default(false) | bool)
     - spur_ok_to_disrupt
     - spur_auth_key_dir != spur_auth_conf_dir

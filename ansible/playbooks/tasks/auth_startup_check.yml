@@ -1,0 +1,101 @@
+---
+# Next-start native-auth barrier: read-only on every host, one verdict on the control node.
+# Vars: asc_operation, asc_phase (preflight|verify), optional asc_hosts / asc_joining.
+- name: Collect next-start auth state
+  spur_auth_state:
+    roles: >-
+      {{ (['controller'] if inventory_hostname in groups['spur_controllers'] else [])
+         + (['agent'] if inventory_hostname in groups['spur_agents'] else [])
+         + (['login'] if inventory_hostname in groups.get('spur_login', []) else []) }}
+    home: "{{ spur_home }}"
+    cluster: "{{ spur_cluster_name }}"
+    auth_enabled: "{{ spur_auth_enabled | default(false) | bool }}"
+    auth_mode: "{{ spur_auth_mode | default('permissive') }}"
+    key_dir: "{{ spur_auth_key_dir }}"
+    install_dir: "{{ spur_install_dir }}"
+    overwrite_conf: "{{ asc_overwrite_conf | default(spur_overwrite_conf | default(false)) | bool }}"
+  register: asc_state
+  ignore_errors: true
+  ignore_unreachable: true
+  check_mode: false
+
+# --limit must not hide the controllers the fleet is judged against.
+- name: Collect next-start auth state on controllers outside this run
+  spur_auth_state:
+    roles: >-
+      {{ ['controller']
+         + (['agent'] if item in groups['spur_agents'] else [])
+         + (['login'] if item in groups.get('spur_login', []) else []) }}
+    home: "{{ hostvars[item].spur_home }}"
+    cluster: "{{ hostvars[item].spur_cluster_name }}"
+    auth_enabled: "{{ hostvars[item].spur_auth_enabled | default(false) | bool }}"
+    auth_mode: "{{ hostvars[item].spur_auth_mode | default('permissive') }}"
+    key_dir: "{{ hostvars[item].spur_auth_key_dir }}"
+    install_dir: "{{ hostvars[item].spur_install_dir }}"
+    overwrite_conf: "{{ asc_overwrite_conf | default(hostvars[item].spur_overwrite_conf | default(false)) | bool }}"
+  loop: "{{ groups['spur_controllers'] | reject('in', ansible_play_hosts_all) | reject('in', asc_hosts | default([])) | list }}"
+  delegate_to: "{{ item }}"
+  register: asc_outside
+  run_once: true  # noqa run-once[task] -- callers use the linear strategy
+  ignore_errors: true
+  ignore_unreachable: true
+  check_mode: false
+
+- name: Record the auth environment the service units will carry
+  ansible.builtin.set_fact:
+    spur_auth_native: "{{ asc_state.native }}"
+    spur_auth_mint: "{{ asc_state.mint_needed }}"
+    spur_auth_mint_cluster: "{{ asc_state.mint.cluster or spur_cluster_name }}"
+    spur_auth_service_env: "{{ asc_state.service_env }}"
+  when: asc_state.next is defined
+
+- name: Refuse unless every target can start with its next-start auth state
+  spur_auth_fleet:
+    hosts: >-
+      {%- set out = {} -%}
+      {%- set outside = {} -%}
+      {%- for r in asc_outside.results | default([]) -%}
+      {%- set _ = outside.update({r.item: r}) -%}
+      {%- endfor -%}
+      {%- for name in ((asc_hosts | default(ansible_play_hosts_all)) + groups['spur_controllers']) | unique -%}
+      {%- set h = hostvars[name] -%}
+      {%- set _ = out.update({name: {
+            'state': outside[name] if name in outside else h.asc_state | default({}),
+            'tolerated': name not in groups['spur_controllers']
+                         and (h.spur_ignore_unreachable_agents | default(false) | bool)}}) -%}
+      {%- endfor -%}
+      {{ out }}
+    operation: "{{ asc_operation }}"
+    phase: "{{ asc_phase }}"
+    auth_enabled: "{{ spur_auth_enabled | default(false) | bool }}"
+    cluster: "{{ spur_cluster_name }}"
+    ha: "{{ groups['spur_controllers'] | length > 1 }}"
+    allow_disable: "{{ spur_auth_disable | default(false) | bool }}"
+    new_trust_root: "{{ spur_auth_new_trust_root | default(false) | bool }}"
+    source_dir: "{{ spur_auth_keys_dir if (spur_auth_enabled | default(false) | bool) else omit }}"
+    joining: "{{ asc_joining | default([]) }}"
+    generator: "{{ groups['spur_controllers'][0] }}"
+  register: asc_fleet
+  delegate_to: localhost
+  become: false
+  vars:
+    # Reads the local key source as the account that distributes it.
+    ansible_connection: local
+    ansible_become: false
+  run_once: true  # noqa run-once[task] -- one verdict for the whole fleet
+  check_mode: false
+  ignore_errors: "{{ not (asc_fatal | default(true) | bool) }}"
+  any_errors_fatal: true
+
+- name: Record the fleet verdict
+  ansible.builtin.set_fact:
+    spur_auth_transition: "{{ asc_fleet.transition | default([]) }}"
+    spur_auth_rotating: "{{ (asc_fleet.rotating | default(false)) or (spur_auth_rotating | default(false)) }}"
+    spur_auth_generate_ok: "{{ asc_fleet.generate | default(false) }}"
+
+- name: Publish the fleet verdict for later plays
+  ansible.builtin.set_fact:
+    spur_auth_verdict: "{{ asc_fleet }}"
+  delegate_to: localhost
+  delegate_facts: true
+  run_once: true  # noqa run-once[task] -- one verdict for the whole fleet

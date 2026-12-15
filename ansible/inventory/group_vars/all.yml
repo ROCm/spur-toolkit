@@ -236,6 +236,10 @@ spur_auth_mode: permissive          # permissive | required
 # spurd-restart requirement (node tokens expire 7 days after each registration
 # and nothing renews them) and is out of scope for this toolkit for now.
 spur_auth_admission_mode: open      # open | token
+# deploy.yml only, with spur_overwrite_conf=true: drop native [auth] from a running cluster.
+spur_auth_disable: false
+# deploy.yml only: generate or distribute a trust root that differs from the hosts' current one.
+spur_auth_new_trust_root: false
 
 # Control-node directory that holds the generated JWKS key sets — the source of
 # truth reused across every run (deploy, rolling upgrade, add_nodes). Auto-

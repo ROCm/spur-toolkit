@@ -167,6 +167,31 @@ class UpgradeTests(unittest.TestCase):
         command.assert_called_once_with([str(install / "spurd"), "-V"])
         self.assertTrue(all((install / name).is_symlink() for name in args["manifest"]))
 
+    def test_verification_accepts_a_deferred_mint_in_the_manifest(self):
+        self.spec = dict(self.spec, auth=True)
+        install, state, args = self.activation_fixture()
+        self.assertIn("spurauthd", args["manifest"])
+        args.update(verify_only=True, auth=False)
+        for name in args["manifest"]:
+            (install / name).unlink()
+            (install / name).symlink_to(self.source / name)
+        with (
+            patch.object(upgrade, "service", return_value=state) as service,
+            patch.object(
+                upgrade, "process_args", return_value=["spurd", "--hostname=a"]
+            ),
+            patch.object(
+                upgrade, "running_digest", return_value=args["manifest"]["spurd"]
+            ),
+            patch.object(upgrade, "command", return_value="new"),
+            patch.object(upgrade, "wait_ready", return_value=state),
+        ):
+            self.assertFalse(upgrade.activate(**args)["changed"])
+        self.assertNotIn("spurauthd", [c.args[0] for c in service.call_args_list])
+        args["verify_only"] = False
+        with self.assertRaisesRegex(ValueError, "Unexpected or missing binaries"):
+            upgrade.activate(**args)
+
     def test_staged_archive_validation_rejects_corruption_and_unsafe_members(self):
         _, _, args = self.activation_fixture()
         upgrade.validate_archive(args["archive"], args["manifest"])

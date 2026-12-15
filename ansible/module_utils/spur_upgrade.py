@@ -352,8 +352,11 @@ def activate(
     )
     if auth:
         required.add("spurauthd")
-    allowed = required | (
-        {"spurstepd", "spur_mpi_pmix.so"} if role == "agent" else set()
+    # A busy agent's deferred mint: verify the installed spurauthd, not the running one.
+    allowed = (
+        required
+        | ({"spurstepd", "spur_mpi_pmix.so"} if role == "agent" else set())
+        | ({"spurauthd"} if verify_only else set())
     )
     if not manifest.keys() <= allowed:
         raise ValueError("Unexpected or missing binaries in upgrade manifest")

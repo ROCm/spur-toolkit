@@ -1,4 +1,24 @@
 ---
+- name: Detect native auth on this host (flag or this cluster's spurauthd unit)
+  ansible.builtin.stat:
+    path: /etc/systemd/system/spurauthd.service
+    get_checksum: false
+  register: spur_auth_unit
+
+- name: Read the installed spurauthd unit
+  ansible.builtin.slurp:
+    src: /etc/systemd/system/spurauthd.service
+  register: spur_auth_unit_body
+  when: spur_auth_unit.stat.exists | default(false)
+
+# The unit path is global; only claim it when it mints for this cluster.
+- name: Record whether native auth was in use here
+  ansible.builtin.set_fact:
+    spur_auth_present: >-
+      {{ (spur_auth_enabled | default(false) | bool)
+         or ((spur_auth_unit_body.content | default('') | b64decode)
+             is search('--cluster\s+' ~ (spur_cluster_name | regex_escape) ~ '(\s|$)', multiline=True)) }}
+
 # The decommissioned host no longer belongs to any cluster, so its credential
 # mint should stop too. No-op (ignored) if auth was never enabled here.
 - name: Stop + disable spurauthd on nodes being removed (native auth)
@@ -8,7 +28,7 @@
     enabled: false
   failed_when: false
   when:
-    - spur_auth_enabled | default(false) | bool
+    - spur_auth_present
     - rn_actual_remove_list | intersect([ansible_hostname | default(inventory_hostname), inventory_hostname]) | length > 0
 
 # CLI conf is always host-local (per spur_auth's own doc), so safe to remove
@@ -18,7 +38,7 @@
     path: "{{ spur_auth_conf_dir }}/spur.conf"
     state: absent
   when:
-    - spur_auth_enabled | default(false) | bool
+    - spur_auth_present
     - rn_actual_remove_list | intersect([ansible_hostname | default(inventory_hostname), inventory_hostname]) | length > 0
 
 # A relocated key directory may be shared with surviving nodes; only wipe local keys.
@@ -30,7 +50,7 @@
   changed_when: true
   failed_when: false
   when:
-    - spur_auth_enabled | default(false) | bool
+    - spur_auth_present
     - rn_actual_remove_list | intersect([ansible_hostname | default(inventory_hostname), inventory_hostname]) | length > 0
     - spur_auth_key_dir == spur_auth_conf_dir
 
@@ -42,7 +62,7 @@
       deleting keys the surviving cluster still needs. Clean them up manually if
       this host truly had its own local copy.
   when:
-    - spur_auth_enabled | default(false) | bool
+    - spur_auth_present
     - rn_actual_remove_list | intersect([ansible_hostname | default(inventory_hostname), inventory_hostname]) | length > 0
     - spur_auth_key_dir != spur_auth_conf_dir
 
@@ -55,5 +75,5 @@
     - '^SPUR_AUTH_PLUGIN='
     - '^SPUR_CLUSTER_NAME='
   when:
-    - spur_auth_enabled | default(false) | bool
+    - spur_auth_present
     - rn_actual_remove_list | intersect([ansible_hostname | default(inventory_hostname), inventory_hostname]) | length > 0

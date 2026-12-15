@@ -10,10 +10,18 @@
   ansible.builtin.include_role:
     name: spur_install
 
-- name: Apply spur_auth
+# Keys were distributed and verified fleet-wide before the restart window.
+- name: Start spurauthd before spurctld restarts
   when: spur_auth_enabled | default(false) | bool
   ansible.builtin.include_role:
     name: spur_auth
+    tasks_from: service
+
+- name: Restart a preserved native mint before spurctld restarts
+  ansible.builtin.include_tasks: restart_preserved_mint.yml
+  when:
+    - not (spur_auth_enabled | default(false) | bool)
+    - spur_auth_mint | default(false) | bool
 
 - name: Apply spur_controller
   vars:

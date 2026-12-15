@@ -1,0 +1,62 @@
+---
+# Runs after the fleet key barrier, so a mint never loads unchecked keys.
+- name: Check that spurauthd is installed
+  ansible.builtin.stat:
+    path: "{{ spur_install_dir }}/spurauthd"
+    get_checksum: false
+  register: spur_auth_binary
+
+- name: Fail if spurauthd is missing
+  ansible.builtin.fail:
+    msg: >-
+      spur_auth_enabled=true but {{ spur_install_dir }}/spurauthd is missing on {{ inventory_hostname }}.
+      Build it with `cargo build --release -p spurauthd` into spur_binary_src,
+      or use a release that includes it, then re-run.
+  when: not spur_auth_binary.stat.exists
+
+- name: Install the spurauthd systemd unit
+  ansible.builtin.template:
+    src: spurauthd.service.j2
+    dest: /etc/systemd/system/spurauthd.service
+    mode: "0644"
+  register: spur_authd_unit
+
+- name: Enable and (re)start spurauthd, then wait for the mint socket
+  ansible.builtin.shell: |
+    set -e
+    systemctl daemon-reload
+    systemctl enable spurauthd
+    systemctl restart spurauthd
+    for i in $(seq 1 30); do
+      [ -S "/run/spur/{{ spur_cluster_name }}/auth.sock" ] && exit 0
+      sleep 1
+    done
+    echo "spurauthd did not create /run/spur/{{ spur_cluster_name }}/auth.sock within 30s"
+    exit 1
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+# --- CLI-facing config + env so root automation and login users present
+# credentials. The daemons get [auth] from their own -f spur.conf instead. ---
+- name: Write the CLI-facing /etc/spur/spur.conf (native plugin)
+  ansible.builtin.template:
+    src: cli-spur.conf.j2
+    dest: "{{ spur_auth_conf_dir }}/spur.conf"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Export SPUR_AUTH_PLUGIN in /etc/environment (interactive shells)
+  ansible.builtin.lineinfile:
+    path: /etc/environment
+    regexp: '^SPUR_AUTH_PLUGIN='
+    line: "SPUR_AUTH_PLUGIN=spur"
+    create: true
+
+- name: Export SPUR_CLUSTER_NAME in /etc/environment (interactive shells)
+  ansible.builtin.lineinfile:
+    path: /etc/environment
+    regexp: '^SPUR_CLUSTER_NAME='
+    line: "SPUR_CLUSTER_NAME={{ spur_cluster_name }}"
+    create: true
