@@ -201,7 +201,6 @@
     - name: Clean native authentication files on a wiping teardown
       ansible.builtin.include_tasks: tasks/teardown_auth.yml
       when:
-        - spur_auth_enabled | default(false) | bool
         - wipe | default(false) | bool
         - spur_ok_to_disrupt
 

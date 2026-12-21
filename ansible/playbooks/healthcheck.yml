@@ -10,6 +10,21 @@
 # Skip agents unreachable over SSH (default false = strict, abort the check):
 #   ansible-playbook playbooks/healthcheck.yml -i inventory/hosts.ini -e spur_ignore_unreachable_agents=true
 
+# Collected first, reported last, so an auth finding does not hide per-host results.
+- name: Native auth next-start readiness (collect)
+  hosts: spur_controllers:spur_agents
+  become: true
+  gather_facts: no
+  strategy: linear
+  tasks:
+    - name: Check the configured auth state across the fleet
+      ansible.builtin.include_tasks: tasks/auth_startup_check.yml
+      vars:
+        asc_operation: health
+        asc_phase: verify
+        asc_overwrite_conf: false
+        asc_fatal: false
+
 - name: Controller health
   hosts: spur_controllers
   become: true
@@ -22,6 +37,7 @@
         install_dir: "{{ spur_install_dir }}"
         home: "{{ spur_home }}"
         auth: "{{ spur_auth_enabled | default(false) | bool }}"
+        auth_detect: true
         cluster: "{{ spur_cluster_name }}"
         key_dir: "{{ spur_auth_key_dir }}"
         accounting: "{{ spur_accounting_enabled | default(true) | bool }}"
@@ -46,6 +62,7 @@
         home: "{{ spur_home }}"
         port: "{{ spur_agent_port }}"
         auth: "{{ spur_auth_enabled | default(false) | bool }}"
+        auth_detect: true
         cluster: "{{ spur_cluster_name }}"
         key_dir: "{{ spur_auth_key_dir }}"
         cgroup: "{{ (spur_cgroup_manage | default(true) | bool) and (spur_cgroup_enabled | default(true) | bool) }}"
@@ -85,3 +102,20 @@
         that: hc_result.problems | length == 0
         success_msg: "{{ inventory_hostname }}: OK"
         fail_msg: "{{ inventory_hostname }}: {{ hc_result.problems | join('; ') }}"
+
+- name: Native auth next-start readiness (report)
+  hosts: localhost
+  become: false
+  gather_facts: no
+  vars:
+    hc_auth: "{{ hostvars['localhost'].spur_auth_verdict | default(none) }}"
+  tasks:
+    - name: Report native auth readiness
+      ansible.builtin.assert:
+        that:
+          - hc_auth is not none
+          - not (hc_auth.failed | default(false))
+        success_msg: "native auth: {{ 'OK' if hc_auth.native | default(false) else 'not in use' }}"
+        fail_msg: >-
+          {{ 'native auth: no readiness verdict was recorded (the check did not run)' if hc_auth is none
+             else hc_auth.msg | default('auth readiness check failed') }}

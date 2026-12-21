@@ -369,7 +369,7 @@ class LocalPlaybooks(unittest.TestCase):
         self.inventory_file(
             {"ctl": {}, "worker": {}}, spur_cluster_admins=["fixture-user"]
         )
-        tasks = yaml.safe_load((ANSIBLE / "roles/spur_auth/tasks/main.yml").read_text())
+        tasks = yaml.safe_load((ANSIBLE / "roles/spur_auth/tasks/keys.yml").read_text())
         names = [
             "Check clock, RBAC principals, and auth binary in one remote call",
             "Warn if no time synchronization is detected",
@@ -563,6 +563,7 @@ class LocalPlaybooks(unittest.TestCase):
         self.env["ANSIBLE_ROLES_PATH"] = str(roles)
         playbook = self.root / "add.yml"
         playbook.write_text((ANSIBLE / "playbooks/add_nodes.yml").read_text())
+        (self.root / "tasks").symlink_to(ANSIBLE / "playbooks/tasks")
         output = self.run_play(playbook, "-e", "new_nodes=worker,second")
         self.assertTrue((added / "spurd").is_file())
         self.assertEqual(list(existing.iterdir()), [])

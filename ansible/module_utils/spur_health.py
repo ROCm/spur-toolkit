@@ -47,8 +47,18 @@ def health(
     accounting,
     cgroup,
     require_stepd,
+    auth_detect=False,
 ):
     problems = []
+    if auth_detect and role != "accounting":
+        # Native auth follows the effective config, not the invocation flag.
+        from ansible.module_utils import spur_auth
+
+        auth = auth or spur_auth.read_config(Path(home) / "etc/spur.conf")["plugin"] == "spur"
+        unit = spur_auth.read_text("/etc/systemd/system/spurauthd.service") or ""
+        jwks = spur_auth.unit_exec_args(unit).get("jwks")
+        if jwks:
+            key_dir = os.path.dirname(jwks)
     if role == "accounting":
         if probe(["systemctl", "is-active", "postgresql"])[1] != "active":
             problems.append("postgresql not active")

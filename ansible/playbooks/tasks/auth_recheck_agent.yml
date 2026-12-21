@@ -1,0 +1,48 @@
+---
+# Agent that missed the fleet preflight: judged against the recorded controllers before its unit is rendered.
+- name: Collect this agent's next-start auth state
+  spur_auth_state:
+    roles: >-
+      {{ ['agent'] + (['login'] if inventory_hostname in groups.get('spur_login', []) else []) }}
+    home: "{{ spur_home }}"
+    cluster: "{{ spur_cluster_name }}"
+    auth_enabled: "{{ spur_auth_enabled | default(false) | bool }}"
+    auth_mode: "{{ spur_auth_mode | default('permissive') }}"
+    key_dir: "{{ spur_auth_key_dir }}"
+    install_dir: "{{ spur_install_dir }}"
+    overwrite_conf: "{{ spur_overwrite_conf | default(false) | bool }}"
+  register: asc_state
+  check_mode: false
+
+# Still down: the play's unreachable-agent tolerance applies, as before the re-check.
+- name: End this run for an agent that is still unreachable
+  ansible.builtin.meta: end_host
+  when: asc_state.unreachable | default(false)
+
+- name: Record the auth environment the service units will carry
+  ansible.builtin.set_fact:
+    spur_auth_native: "{{ asc_state.native }}"
+    spur_auth_mint: "{{ asc_state.mint_needed }}"
+    spur_auth_mint_cluster: "{{ asc_state.mint.cluster or spur_cluster_name }}"
+    spur_auth_service_env: "{{ asc_state.service_env }}"
+
+- name: Refuse to restart this agent unless it can start against the controllers
+  spur_auth_fleet:
+    hosts: >-
+      {%- set out = {inventory_hostname: {'state': asc_state, 'tolerated': false}} -%}
+      {%- for name in groups['spur_controllers'] if hostvars[name].asc_state.next is defined -%}
+      {%- set _ = out.update({name: {'state': hostvars[name].asc_state, 'tolerated': false}}) -%}
+      {%- endfor -%}
+      {{ out }}
+    operation: "{{ asc_operation }}"
+    phase: verify
+    auth_enabled: "{{ spur_auth_enabled | default(false) | bool }}"
+    cluster: "{{ spur_cluster_name }}"
+    ha: "{{ groups['spur_controllers'] | length > 1 }}"
+    allow_disable: "{{ spur_auth_disable | default(false) | bool }}"
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_connection: local
+    ansible_become: false
+  check_mode: false

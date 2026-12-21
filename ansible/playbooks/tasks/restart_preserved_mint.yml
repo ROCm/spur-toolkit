@@ -1,0 +1,23 @@
+---
+# Restart re-creates auth.sock, which running container jobs hold by bind mount; skip when already current.
+- name: Restart the preserved spurauthd only if its binary changed or it is not serving
+  ansible.builtin.shell: |
+    set -e
+    sock={{ ('/run/spur/' ~ spur_auth_mint_cluster ~ '/auth.sock') | quote }}
+    pid=$(systemctl show -p MainPID --value spurauthd 2>/dev/null || echo 0)
+    if [ "${pid:-0}" -gt 0 ] && [ /proc/$pid/exe -ef {{ (spur_install_dir ~ '/spurauthd') | quote }} ] && [ -S "$sock" ]; then
+      echo current
+      exit 0
+    fi
+    systemctl daemon-reload
+    systemctl restart spurauthd
+    for i in $(seq 1 30); do
+      [ -S "$sock" ] && echo restarted && exit 0
+      sleep 1
+    done
+    echo "spurauthd did not create $sock within 30s"
+    exit 1
+  args:
+    executable: /bin/bash
+  register: spur_preserved_mint
+  changed_when: "'restarted' in spur_preserved_mint.stdout"

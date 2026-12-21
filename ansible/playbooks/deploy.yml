@@ -31,6 +31,18 @@
 # Missing components or a pinned-release mismatch trigger an upstream download.
 # Complete latest/nightly installs are reused unless spur_force_reinstall=true.
 
+- name: Native auth startup preflight (read-only, before any install or restart)
+  hosts: "spur_controllers:spur_agents{{ ':spur_login' if (spur_auth_enabled | default(false) | bool) else '' }}"
+  become: true
+  gather_facts: no
+  strategy: linear
+  tasks:
+    - name: Check next-start auth readiness across the fleet
+      ansible.builtin.include_tasks: tasks/auth_startup_check.yml
+      vars:
+        asc_operation: deploy
+        asc_phase: preflight
+
 - name: Preflight + install Spur on all hosts
   # Accounting is embedded in spurctld now — a dedicated (non-controller/non-agent)
   # accounting host runs only Postgres and needs no spur binaries, so it is not
@@ -88,25 +100,104 @@
   roles:
     - role: spur_wireguard
 
-- name: Provision native authentication (keys + spurauthd) on every host
+- name: Distribute native auth keys on every host
   # Runs after WireGuard so key distribution isn't affected by the mesh coming up.
   hosts: "spur_controllers:spur_agents:spur_login{{ '' if ((spur_auth_enabled | default(false) | bool) and not (spur_ignore_unreachable_agents | default(false) | bool)) else ':!all' }}"
   become: true
   gather_facts: no
   any_errors_fatal: true
-  roles:
-    - role: spur_auth
+  tasks:
+    - name: Distribute this host's key files
+      ansible.builtin.include_role:
+        name: spur_auth
+        tasks_from: keys
 
-- name: Provision native authentication (keys + spurauthd) on every host (tolerate unreachable agents)
+- name: Distribute native auth keys on every host (tolerate unreachable agents)
   # A down agent is skipped when spur_ignore_unreachable_agents=true; a down
-  # controller is still caught by the strict "Start controller" play below.
+  # controller fails the verification barrier below.
   hosts: "spur_controllers:spur_agents:spur_login{{ '' if ((spur_auth_enabled | default(false) | bool) and (spur_ignore_unreachable_agents | default(false) | bool)) else ':!all' }}"
   become: true
   gather_facts: no
   ignore_unreachable: true
   any_errors_fatal: false
-  roles:
-    - role: spur_auth
+  tasks:
+    - name: Distribute this host's key files
+      ansible.builtin.include_role:
+        name: spur_auth
+        tasks_from: keys
+
+- name: Verify the distributed keys across the fleet before any mint or daemon starts
+  hosts: "spur_controllers:spur_agents:spur_login{{ '' if (spur_auth_enabled | default(false) | bool) else ':!all' }}"
+  become: true
+  gather_facts: no
+  strategy: linear
+  tasks:
+    - name: Check the final next-start auth state
+      ansible.builtin.include_tasks: tasks/auth_startup_check.yml
+      vars:
+        asc_operation: deploy
+        asc_phase: verify
+
+- name: Start spurauthd on every host
+  hosts: "spur_controllers:spur_agents:spur_login{{ '' if ((spur_auth_enabled | default(false) | bool) and not (spur_ignore_unreachable_agents | default(false) | bool)) else ':!all' }}"
+  become: true
+  gather_facts: no
+  any_errors_fatal: true
+  tasks:
+    - name: Start the mint and write the CLI auth config
+      ansible.builtin.include_role:
+        name: spur_auth
+        tasks_from: service
+
+- name: Start spurauthd on every host (tolerate unreachable agents)
+  hosts: "spur_controllers:spur_agents:spur_login{{ '' if ((spur_auth_enabled | default(false) | bool) and (spur_ignore_unreachable_agents | default(false) | bool)) else ':!all' }}"
+  become: true
+  gather_facts: no
+  ignore_unreachable: true
+  any_errors_fatal: false
+  tasks:
+    - name: Start the mint and write the CLI auth config
+      ansible.builtin.include_role:
+        name: spur_auth
+        tasks_from: service
+      when: asc_state.next is defined
+
+- name: Restart a preserved native mint on the new build
+  hosts: "spur_controllers:spur_agents:spur_login{{ '' if not (spur_auth_enabled | default(false) | bool) else ':!all' }}"
+  become: true
+  gather_facts: no
+  ignore_unreachable: "{{ spur_ignore_unreachable_agents | default(false) | bool }}"
+  tasks:
+    # Agent-only hosts restart theirs after the busy-node guard in the agent play.
+    - name: Restart spurauthd with its existing unit
+      ansible.builtin.include_tasks: tasks/restart_preserved_mint.yml
+      when:
+        - spur_auth_mint | default(false) | bool
+        - inventory_hostname not in groups['spur_agents'] or inventory_hostname in groups['spur_controllers']
+
+# CLI stops presenting native credentials before the daemons restart without it.
+- name: Drop the native CLI auth config before an intentional auth disable
+  hosts: "spur_controllers:spur_agents:spur_login{{ '' if ((spur_auth_disable | default(false) | bool) and not (spur_auth_enabled | default(false) | bool)) else ':!all' }}"
+  become: true
+  gather_facts: no
+  ignore_unreachable: "{{ spur_ignore_unreachable_agents | default(false) | bool }}"
+  tasks:
+    - name: Remove the Ansible-managed native CLI spur.conf
+      ansible.builtin.shell: |
+        f={{ (spur_auth_conf_dir ~ '/spur.conf') | quote }}
+        grep -q 'Managed by Ansible (spur_auth role)' "$f" 2>/dev/null || exit 0
+        rm -f "$f" && echo removed
+      args:
+        executable: /bin/bash
+      register: spur_auth_cli_removed
+      changed_when: "'removed' in spur_auth_cli_removed.stdout"
+
+    - name: Remove the native auth exports from /etc/environment
+      ansible.builtin.lineinfile:
+        path: /etc/environment
+        regexp: "^{{ item }}="
+        state: absent
+      loop: [SPUR_AUTH_PLUGIN, SPUR_CLUSTER_NAME]
 
 - name: Deploy accounting, start controllers, configure login nodes
   # Merged into one play: a play runs its role list as a sequence of tasks
@@ -133,22 +224,15 @@
         gather_subset: "{{ spur_gather_subset | default(['!all', 'network', 'hardware', 'distribution']) }}"
       when: ansible_default_ipv4 is not defined
 
-    # Native auth plugin switch (jwt->spur) or a mode flip must not leave a
-    # switched leader forwarding to / deciding for an unswitched peer, so on an
-    # HA cluster every controller must cross together. deploy.yml already
-    # restarts controllers in parallel; this explicit stop-all barrier (pre_tasks
-    # finish on ALL hosts before any role starts) guarantees none is briefly
-    # serving the old plugin while another serves the new one. No-op on a fresh
-    # install (nothing running yet). Controllers only; login/accounting hosts in
-    # this play's union are skipped by the when.
-    - name: Stop spurctld on all controllers together before an auth plugin switch
+    # No switched leader may forward to an unswitched peer: pre_tasks finish on all hosts first.
+    - name: Stop spurctld on all controllers together before an auth plugin/mode/trust-root transition
       ansible.builtin.systemd:
         name: spurctld
         state: stopped
       failed_when: false
       when:
-        - spur_auth_enabled | default(false) | bool
         - inventory_hostname in groups['spur_controllers']
+        - (spur_auth_transition | default([]) | length > 0) or (spur_auth_rotating | default(false) | bool)
   roles:
     # No role-level `when` on spur_accounting itself here: its pre-merge
     # spurdbd cleanup tasks are intentionally unconditional (see the role's
@@ -195,6 +279,13 @@
     # branch (the only place this is read) can never trigger.
     dckj_force_flag: ""
   pre_tasks: &deploy_agents_pre_tasks
+    # Before the drain, so a refusal leaves the agent schedulable.
+    - name: Judge an agent the auth preflight could not reach before rendering its unit
+      ansible.builtin.include_tasks: tasks/auth_recheck_agent.yml
+      vars:
+        asc_operation: deploy
+      when: asc_state.next is not defined
+
     - name: Resolve this node's registered name
       ansible.builtin.set_fact:
         spur_node_name: "{{ spur_node_name | default(ansible_hostname | default(inventory_hostname)) }}"
@@ -223,6 +314,14 @@
       ansible.builtin.include_tasks: tasks/drain_and_guard_agent.yml
       when: deploy_agent_registered
   tasks:
+    - name: Restart a preserved native mint on an agent selected for deployment
+      ansible.builtin.include_tasks: tasks/restart_preserved_mint.yml
+      when:
+        - not (spur_auth_enabled | default(false) | bool)
+        - spur_auth_mint | default(false) | bool
+        - inventory_hostname not in groups['spur_controllers']
+        - not deploy_agent_registered or not (spur_node_busy | default(false)) or dckj_force_busy
+
     - name: Configure agents selected for deployment
       ansible.builtin.include_role:
         name: spur_agent
@@ -253,6 +352,14 @@
   vars: *deploy_agents_vars
   pre_tasks: *deploy_agents_pre_tasks
   tasks:
+    - name: Restart a preserved native mint on an agent selected for deployment
+      ansible.builtin.include_tasks: tasks/restart_preserved_mint.yml
+      when:
+        - not (spur_auth_enabled | default(false) | bool)
+        - spur_auth_mint | default(false) | bool
+        - inventory_hostname not in groups['spur_controllers']
+        - not deploy_agent_registered or not (spur_node_busy | default(false)) or dckj_force_busy
+
     - name: Configure agents selected for deployment
       ansible.builtin.include_role:
         name: spur_agent
@@ -261,6 +368,19 @@
         not (spur_node_busy | default(false)) or
         dckj_force_busy
   post_tasks: *deploy_agents_post_tasks
+
+- name: Stop the credential mint after an intentional auth disable
+  hosts: "spur_controllers:spur_agents:spur_login{{ '' if ((spur_auth_disable | default(false) | bool) and not (spur_auth_enabled | default(false) | bool)) else ':!all' }}"
+  become: true
+  gather_facts: no
+  ignore_unreachable: "{{ spur_ignore_unreachable_agents | default(false) | bool }}"
+  tasks:
+    - name: Stop and disable spurauthd
+      ansible.builtin.systemd:
+        name: spurauthd
+        state: stopped
+        enabled: false
+      failed_when: false
 
 - name: Verify with test jobs
   # Opt-in (see spur_verify_enabled) — submits a real job, so it's off by

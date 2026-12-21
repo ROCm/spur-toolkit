@@ -4,6 +4,12 @@
     gather_subset: "{{ spur_gather_subset }}"
   when: ansible_default_ipv4 is not defined
 
+- name: Judge an agent the auth preflight could not reach before rendering its unit
+  ansible.builtin.include_tasks: auth_recheck_agent.yml
+  vars:
+    asc_operation: rolling
+  when: asc_state.next is not defined
+
 - name: Drain + guard this node against job loss before touching its binaries
   ansible.builtin.include_tasks: drain_and_guard_agent.yml
 
@@ -51,7 +57,8 @@
   ansible.builtin.include_role:
     name: spur_install
 
-- name: Apply spur_auth
+# Keys were distributed and verified fleet-wide before the restart window.
+- name: Start spurauthd before spurd restarts
   when: >-
     (spur_auth_enabled | default(false) | bool)
     and (not (spur_node_busy | default(false))
@@ -59,6 +66,23 @@
          or (spur_node_in_place | default(false)))
   ansible.builtin.include_role:
     name: spur_auth
+    tasks_from: service
+
+# A busy in-place node keeps its running mint; the next run on an idle node restarts it.
+- name: Defer a preserved native mint restart on a busy node
+  ansible.builtin.set_fact:
+    spur_auth_mint_deferred: >-
+      {{ (spur_auth_mint | default(false) | bool)
+         and not (spur_auth_enabled | default(false) | bool)
+         and (spur_node_busy | default(false))
+         and not (spur_force_upgrade_busy_agents | default(false) | bool) }}
+
+- name: Restart a preserved native mint before spurd restarts
+  ansible.builtin.include_tasks: restart_preserved_mint.yml
+  when: >-
+    not (spur_auth_enabled | default(false) | bool)
+    and (spur_auth_mint | default(false) | bool)
+    and not spur_auth_mint_deferred
 
 - name: Apply spur_agent
   when: >-

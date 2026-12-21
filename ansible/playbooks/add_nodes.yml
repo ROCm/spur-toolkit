@@ -78,6 +78,20 @@
   ignore_unreachable: "{{ spur_ignore_unreachable_agents | default(false) | bool }}"
   tasks: []
 
+# Joiners must match the running controllers' auth; read-only, before any install.
+- name: Native auth startup preflight for the join
+  hosts: "{{ (groups['spur_controllers'] + (new_nodes | default('') | split(',') | map('trim') | select | list)) | unique | join(':') }}"
+  become: true
+  gather_facts: no
+  strategy: linear
+  tasks:
+    - name: Check next-start auth readiness for controllers and joining nodes
+      ansible.builtin.include_tasks: tasks/auth_startup_check.yml
+      vars:
+        asc_operation: add_nodes
+        asc_phase: preflight
+        asc_joining: "{{ new_nodes | default('') | split(',') | map('trim') | select | list }}"
+
 # Join the new node to the mesh BEFORE spurd starts (spurd reaches the controller over the mesh).
 # ALL existing mesh members (controllers + agents + login) AND the new node run the role together:
 # the new node net-joins the bootstrap, and every existing member both registers the new node as a
@@ -144,12 +158,27 @@
       when: not an_registered
     # A new agent joining an auth-enabled cluster needs its keys + spurauthd
     # before spurd starts (spurd mints its register call). Keys come from the
-    # control-node spur_auth_keys_dir (already the source of truth), so nothing
-    # is regenerated. Gated on spur_auth_enabled and the same not-already-
-    # registered guard as the roles around it.
-    - name: Provision authentication on unregistered agents
+    # control-node spur_auth_keys_dir; the preflight refused an empty source on
+    # an established cluster, so nothing is regenerated.
+    - name: Distribute keys to unregistered agents
       ansible.builtin.include_role:
         name: spur_auth
+        tasks_from: keys
+      when:
+        - spur_auth_enabled | default(false) | bool
+        - not an_registered
+    - name: Verify joining keys against the controllers before starting anything
+      ansible.builtin.include_tasks: tasks/auth_startup_check.yml
+      when: spur_auth_enabled | default(false) | bool
+      vars:
+        asc_operation: add_nodes
+        asc_phase: verify
+        asc_hosts: "{{ (groups['spur_controllers'] + ansible_play_hosts_all) | unique }}"
+        asc_joining: "{{ ansible_play_hosts_all }}"
+    - name: Start spurauthd on unregistered agents
+      ansible.builtin.include_role:
+        name: spur_auth
+        tasks_from: service
       when:
         - spur_auth_enabled | default(false) | bool
         - not an_registered
